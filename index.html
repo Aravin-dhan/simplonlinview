@@ -1,0 +1,792 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Simple Online Document Viewer</title>
+  <link rel="stylesheet" href="assets/style.css" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='2' fill='%234c9ffe'/%3E%3Ctext x='8' y='12' text-anchor='middle' font-size='10' fill='white' font-family='Arial, Helvetica, sans-serif'%3EV%3C/text%3E%3C/svg%3E" />
+
+  <!-- Libraries via CDN -->
+  <!-- PDF.js -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+  <!-- Mammoth for DOCX -->
+  <script src="https://unpkg.com/mammoth/mammoth.browser.min.js"></script>
+  <!-- SheetJS for XLSX -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+  <!-- JSZip for PPTX parsing -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+</head>
+<body>
+  <header>
+    <h1>Simple Online Document Viewer</h1>
+    <p>Open multiple files, search across them, and copy text.</p>
+
+    <div class="searchbar">
+      <input id="searchInput" type="text" placeholder="Search… (Enter for next)" />
+      <label title="Case sensitive"><input id="searchCase" type="checkbox" /> Aa</label>
+      <label title="Search scope"><select id="searchScope"><option value="current">Current doc</option><option value="all">All docs</option></select></label>
+      <button id="searchPrev" title="Previous match">Prev</button>
+      <button id="searchNext" title="Next match">Next</button>
+      <span id="searchInfo" class="muted">0 / 0</span>
+    </div>
+  </header>
+
+  <main>
+    <nav id="tabs" class="tabs" aria-label="Open documents"></nav>
+    <section class="uploader">
+      <label for="fileInput" class="file-label">Add files</label>
+      <input id="fileInput" type="file" class="hidden" multiple />
+      <div id="dropZone" class="dropzone">Drop files here or click to select</div>
+      <div class="hint">Supported: .pdf, .docx, .xlsx, .pptx</div>
+    </section>
+
+    <section class="controls" id="controls" hidden>
+      <div id="pdfControls" class="control-row" hidden>
+        <button id="prevPage">Prev</button>
+        <span id="pageInfo">Page 1 / 1</span>
+        <button id="nextPage">Next</button>
+        <label class="zoom">Zoom <input id="zoom" type="range" min="50" max="200" step="10" value="100"></label>
+        <button id="copyPdfText">Copy all text</button>
+      </div>
+      <div id="xlsxControls" class="control-row" hidden>
+        <label>Sheet
+          <select id="sheetSelect"></select>
+        </label>
+        <button id="copySheetTsv">Copy sheet as TSV</button>
+      </div>
+      <div id="pptxControls" class="control-row" hidden>
+        <button id="copyAllPptx">Copy all slide text</button>
+      </div>
+      <div id="genericControls" class="control-row" hidden>
+        <button id="copyAll">Copy all text</button>
+      </div>
+    </section>
+
+    <section id="viewer" class="viewer">
+      <div id="message" class="message">No file loaded.</div>
+      <div id="content" class="content"></div>
+    </section>
+
+    <section id="searchResults" class="search-results" hidden></section>
+  </main>
+
+  <footer>
+    <small>All processing happens in your browser. No uploads.</small>
+  </footer>
+
+  <script>
+    // Configure PDF.js worker
+    if (window['pdfjsLib']) {
+      pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+    }
+
+    const fileInput = document.getElementById('fileInput');
+    const dropZone = document.getElementById('dropZone');
+    const viewer = document.getElementById('viewer');
+    const content = document.getElementById('content');
+    const message = document.getElementById('message');
+    const tabs = document.getElementById('tabs');
+    const controls = document.getElementById('controls');
+    const pdfControls = document.getElementById('pdfControls');
+    const xlsxControls = document.getElementById('xlsxControls');
+    const pptxControls = document.getElementById('pptxControls');
+    const genericControls = document.getElementById('genericControls');
+    const copyAllBtn = document.getElementById('copyAll');
+    const copyAllPptxBtn = document.getElementById('copyAllPptx');
+    const copyPdfTextBtn = document.getElementById('copyPdfText');
+    const copySheetTsvBtn = document.getElementById('copySheetTsv');
+
+    // PDF Controls
+    const prevPageBtn = document.getElementById('prevPage');
+    const nextPageBtn = document.getElementById('nextPage');
+    const pageInfo = document.getElementById('pageInfo');
+    const zoomInput = document.getElementById('zoom');
+
+    // Search controls
+    const searchInput = document.getElementById('searchInput');
+    const searchCase = document.getElementById('searchCase');
+    const searchScope = document.getElementById('searchScope');
+    const searchPrev = document.getElementById('searchPrev');
+    const searchNext = document.getElementById('searchNext');
+    const searchInfo = document.getElementById('searchInfo');
+    const searchResults = document.getElementById('searchResults');
+
+    // Document manager
+    let docs = []; // {id, name, type, arrayBuffer, state, index}
+    let activeId = null;
+    let autoInc = 1;
+
+    function resetUI() {
+      content.innerHTML = '';
+      message.textContent = '';
+      controls.hidden = false;
+      pdfControls.hidden = true;
+      xlsxControls.hidden = true;
+      pptxControls.hidden = true;
+      genericControls.hidden = true;
+    }
+
+    function setMessage(text) {
+      content.innerHTML = '';
+      message.textContent = text;
+    }
+
+    function humanFileType(name) {
+      const ext = name.split('.').pop().toLowerCase();
+      return ext;
+    }
+
+    async function handleFiles(fileList) {
+      if (!fileList || !fileList.length) return;
+      const files = Array.from(fileList);
+      for (const file of files) {
+        const ext = humanFileType(file.name);
+        if (!['pdf','docx','xlsx','pptx'].includes(ext)) {
+          continue;
+        }
+        const arrayBuffer = await file.arrayBuffer();
+        const doc = { id: autoInc++, name: file.name, type: ext, arrayBuffer, state: {}, index: {}, query: {text:'', matches:[], current:-1} };
+        docs.push(doc);
+        addTab(doc);
+        // Auto-open the last added
+        switchDoc(doc.id);
+      }
+    }
+
+    // Drag & Drop
+    dropZone.addEventListener('click', () => fileInput.click());
+    dropZone.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      dropZone.classList.add('dragover');
+    });
+    dropZone.addEventListener('dragleave', () => dropZone.classList.remove('dragover'));
+    dropZone.addEventListener('drop', (e) => {
+      e.preventDefault();
+      dropZone.classList.remove('dragover');
+      handleFiles(e.dataTransfer.files);
+    });
+    fileInput.addEventListener('change', (e) => handleFiles(e.target.files));
+
+    // Generic copy button
+    copyAllBtn.addEventListener('click', () => {
+      const text = content.innerText || content.textContent || '';
+      navigator.clipboard.writeText(text).then(() => {
+        copyAllBtn.textContent = 'Copied!';
+        setTimeout(() => (copyAllBtn.textContent = 'Copy all text'), 1200);
+      }).catch(() => alert('Copy failed.')); 
+    });
+
+    copyPdfTextBtn.addEventListener('click', () => {
+      const doc = getActiveDoc();
+      if (!doc || doc.type !== 'pdf' || !doc.index.pages) return;
+      const text = doc.index.pages.map(p => `--- Page ${p.num} ---\n${p.text}`).join('\n\n');
+      navigator.clipboard.writeText(text).then(() => flash(copyPdfTextBtn)).catch(() => alert('Copy failed.'));
+    });
+
+    copySheetTsvBtn.addEventListener('click', () => {
+      const doc = getActiveDoc();
+      if (!doc || doc.type !== 'xlsx') return;
+      const name = document.getElementById('sheetSelect').value;
+      const sheet = doc.index.sheets.find(s => s.name === name);
+      if (!sheet) return;
+      const tsv = sheet.tsv || '';
+      navigator.clipboard.writeText(tsv).then(() => flash(copySheetTsvBtn)).catch(() => alert('Copy failed.'));
+    });
+
+    // PDF Rendering
+    async function renderPDFDoc(doc) {
+      if (!window['pdfjsLib']) {
+        setMessage('PDF.js library not loaded.');
+        return;
+      }
+      pdfControls.hidden = false;
+
+      if (!doc.state.pdfDoc) {
+        const loadingTask = pdfjsLib.getDocument({ data: doc.arrayBuffer });
+        doc.state.pdfDoc = await loadingTask.promise;
+        doc.state.currentPage = 1;
+        doc.state.scale = parseInt(zoomInput.value, 10) / 100;
+      } else {
+        // sync UI controls to doc state
+        zoomInput.value = Math.round(doc.state.scale * 100);
+      }
+      await renderPDFPage(doc, doc.state.currentPage);
+
+      prevPageBtn.onclick = async () => {
+        const d = getActiveDoc();
+        if (!d) return;
+        if (d.state.currentPage <= 1) return;
+        d.state.currentPage -= 1;
+        await renderPDFPage(d, d.state.currentPage);
+      };
+      nextPageBtn.onclick = async () => {
+        const d = getActiveDoc();
+        if (!d) return;
+        if (d.state.currentPage >= d.state.pdfDoc.numPages) return;
+        d.state.currentPage += 1;
+        await renderPDFPage(d, d.state.currentPage);
+      };
+      zoomInput.oninput = async () => {
+        const d = getActiveDoc();
+        if (!d) return;
+        d.state.scale = parseInt(zoomInput.value, 10) / 100;
+        await renderPDFPage(d, d.state.currentPage);
+      };
+    }
+
+    async function renderPDFPage(doc, pageNum) {
+      content.innerHTML = '';
+      const page = await doc.state.pdfDoc.getPage(pageNum);
+      const viewport = page.getViewport({ scale: doc.state.scale });
+
+      const canvas = document.createElement('canvas');
+      const ctx = canvas.getContext('2d');
+      canvas.width = viewport.width;
+      canvas.height = viewport.height;
+
+      const renderTask = page.render({ canvasContext: ctx, viewport });
+      await renderTask.promise;
+
+      // Text layer to enable text selection/copy
+      const textContent = await page.getTextContent();
+      const textLayerDiv = document.createElement('div');
+      textLayerDiv.className = 'textLayer';
+      textLayerDiv.style.width = canvas.width + 'px';
+      textLayerDiv.style.height = canvas.height + 'px';
+
+      // Basic text-layer positioning
+      const textItems = textContent.items;
+      textItems.forEach((item) => {
+        const span = document.createElement('span');
+        const transform = pdfjsLib.Util.transform(viewport.transform, item.transform);
+        const x = transform[4];
+        const y = transform[5];
+        span.textContent = item.str;
+        span.style.left = x + 'px';
+        span.style.top = (canvas.height - y) + 'px';
+        const fontSize = Math.hypot(item.transform[0], item.transform[1]);
+        span.style.fontSize = (fontSize * doc.state.scale) + 'px';
+        span.style.position = 'absolute';
+        // lightweight highlight for PDF search: mark items containing query
+        const q = (doc.query.text || '').trim();
+        if (q) {
+          const hay = searchCase.checked ? item.str : item.str.toLowerCase();
+          const needle = searchCase.checked ? q : q.toLowerCase();
+          if (needle && hay.includes(needle)) {
+            span.classList.add('pdf-hit');
+          }
+        }
+        textLayerDiv.appendChild(span);
+      });
+
+      const pageContainer = document.createElement('div');
+      pageContainer.className = 'pdf-page';
+      pageContainer.style.width = canvas.width + 'px';
+      pageContainer.style.height = canvas.height + 'px';
+      pageContainer.appendChild(canvas);
+      pageContainer.appendChild(textLayerDiv);
+      content.appendChild(pageContainer);
+
+      pageInfo.textContent = `Page ${doc.state.currentPage} / ${doc.state.pdfDoc.numPages}`;
+
+      // Build text index for the page for copying/search results (once)
+      if (!doc.index.pages) doc.index.pages = [];
+      if (!doc.index.pages.find(p => p.num === pageNum)) {
+        const text = textItems.map(it => it.str).join('\n');
+        doc.index.pages.push({ num: pageNum, text });
+      }
+    }
+
+    // DOCX rendering via Mammoth
+    async function renderDOCXDoc(doc) {
+      if (!window['mammoth']) {
+        setMessage('Mammoth library not loaded.');
+        return;
+      }
+      genericControls.hidden = false;
+      message.textContent = 'Loading DOCX...';
+      const result = await mammoth.convertToHtml({ arrayBuffer: doc.arrayBuffer }, {
+        styleMap: [
+          'p[style-name="Title"] => h1.fw-600',
+          'p[style-name="Subtitle"] => h2.subtitle',
+          'b => strong',
+          'i => em'
+        ]
+      });
+      message.textContent = '';
+      const container = document.createElement('div');
+      container.className = 'docx-html';
+      container.innerHTML = result.value;
+      content.appendChild(container);
+
+      // index text for search
+      doc.index.text = container.innerText || container.textContent || '';
+    }
+
+    // XLSX rendering via SheetJS
+    async function renderXLSXDoc(doc) {
+      if (!window['XLSX']) {
+        setMessage('SheetJS library not loaded.');
+        return;
+      }
+      xlsxControls.hidden = false;
+      genericControls.hidden = false;
+      message.textContent = 'Parsing spreadsheet...';
+
+      const wb = XLSX.read(doc.arrayBuffer, { type: 'array' });
+      doc.state.workbook = wb;
+      message.textContent = '';
+
+      const sheetSelect = document.getElementById('sheetSelect');
+      sheetSelect.innerHTML = '';
+      wb.SheetNames.forEach((name, idx) => {
+        const opt = document.createElement('option');
+        opt.value = name; opt.textContent = name;
+        if (idx === 0) opt.selected = true;
+        sheetSelect.appendChild(opt);
+      });
+
+      // build indexes per sheet
+      doc.index.sheets = wb.SheetNames.map((name) => {
+        const ws = wb.Sheets[name];
+        const rows = XLSX.utils.sheet_to_json(ws, { header: 1, blankrows: false });
+        const text = rows.map(r => (r||[]).join('\t')).join('\n');
+        const tsv = text;
+        return { name, text, tsv };
+      });
+
+      function renderSheet(name) {
+        const ws = wb.Sheets[name];
+        const html = XLSX.utils.sheet_to_html(ws, { header: '', footer: '' });
+        content.innerHTML = html;
+        // Make table nicer to copy
+        const table = content.querySelector('table');
+        if (table) table.classList.add('sheet-table');
+      }
+
+      sheetSelect.onchange = () => renderSheet(sheetSelect.value);
+      renderSheet(wb.SheetNames[0]);
+    }
+
+    // PPTX text extraction via JSZip
+    async function renderPPTXDoc(doc) {
+      if (!window['JSZip']) {
+        setMessage('JSZip library not loaded.');
+        return;
+      }
+      pptxControls.hidden = false;
+      genericControls.hidden = false;
+      message.textContent = 'Extracting slide text...';
+
+      const zip = await JSZip.loadAsync(doc.arrayBuffer);
+
+      // Find slide files
+      const slideFiles = Object.keys(zip.files)
+        .filter((p) => p.startsWith('ppt/slides/slide') && p.endsWith('.xml'))
+        .sort((a, b) => {
+          const an = parseInt(a.match(/slide(\d+)\.xml/)[1], 10);
+          const bn = parseInt(b.match(/slide(\d+)\.xml/)[1], 10);
+          return an - bn;
+        });
+
+      const slides = [];
+      for (const path of slideFiles) {
+        const xmlText = await zip.files[path].async('text');
+        const parser = new DOMParser();
+        const xml = parser.parseFromString(xmlText, 'application/xml');
+        slides.push(extractSlideText(xml));
+      }
+      doc.index.slides = slides.map((lines, i) => ({ num: i+1, lines, text: lines.join('\n') }));
+      message.textContent = '';
+      content.innerHTML = '';
+
+      slides.forEach((lines, i) => {
+        const section = document.createElement('section');
+        section.className = 'slide-section';
+        const h = document.createElement('h3');
+        h.textContent = `Slide ${i + 1}`;
+        section.appendChild(h);
+        const btn = document.createElement('button');
+        btn.textContent = 'Copy slide text';
+        btn.addEventListener('click', () => {
+          const text = lines.join('\n');
+          navigator.clipboard.writeText(text).then(() => flash(btn)).catch(() => alert('Copy failed.'));
+        });
+        section.appendChild(btn);
+
+        if (lines.length === 0) {
+          const p = document.createElement('p');
+          p.textContent = '(no extractable text)';
+          section.appendChild(p);
+        } else {
+          const ul = document.createElement('ul');
+          ul.className = 'slide-list';
+          lines.forEach((ln) => {
+            const li = document.createElement('li');
+            li.textContent = ln;
+            ul.appendChild(li);
+          });
+          section.appendChild(ul);
+        }
+        content.appendChild(section);
+      });
+
+      copyAllPptxBtn.onclick = () => {
+        const allText = slides.map((lines, i) => `Slide ${i + 1}\n` + lines.join('\n')).join('\n\n');
+        navigator.clipboard.writeText(allText).then(() => {
+          copyAllPptxBtn.textContent = 'Copied!';
+          setTimeout(() => (copyAllPptxBtn.textContent = 'Copy all slide text'), 1200);
+        }).catch(() => alert('Copy failed.'));
+      };
+    }
+
+    function extractSlideText(xml) {
+      const A_NS = 'http://schemas.openxmlformats.org/drawingml/2006/main';
+      const P_NS = 'http://schemas.openxmlformats.org/presentationml/2006/main';
+      const lines = [];
+
+      // Find all text paragraphs within shapes
+      const pNodes = xml.getElementsByTagNameNS(A_NS, 'p'); // drawingML paragraph
+      for (let i = 0; i < pNodes.length; i++) {
+        const par = pNodes[i];
+        let buffer = '';
+        // Runs within paragraph
+        const runs = par.getElementsByTagNameNS(A_NS, 'r');
+        for (let r = 0; r < runs.length; r++) {
+          const t = runs[r].getElementsByTagNameNS(A_NS, 't')[0];
+          if (t && t.textContent) buffer += t.textContent;
+          const breaks = runs[r].getElementsByTagNameNS(A_NS, 'br');
+          if (breaks && breaks.length) buffer += '\n';
+        }
+        if (buffer.trim().length) lines.push(buffer.trim());
+      }
+
+      // Also catch title placeholders text from p:txBody a:p
+      const txBodies = xml.getElementsByTagNameNS(P_NS, 'txBody');
+      for (let b = 0; b < txBodies.length; b++) {
+        const aParas = txBodies[b].getElementsByTagNameNS(A_NS, 'p');
+        for (let j = 0; j < aParas.length; j++) {
+          const aRuns = aParas[j].getElementsByTagNameNS(A_NS, 'r');
+          let text = '';
+          for (let k = 0; k < aRuns.length; k++) {
+            const t = aRuns[k].getElementsByTagNameNS(A_NS, 't')[0];
+            if (t && t.textContent) text += t.textContent;
+            const brs = aRuns[k].getElementsByTagNameNS(A_NS, 'br');
+            if (brs && brs.length) text += '\n';
+          }
+          if (text.trim().length) lines.push(text.trim());
+        }
+      }
+
+      // Deduplicate consecutive duplicates
+      const deduped = [];
+      for (let i = 0; i < lines.length; i++) {
+        if (i === 0 || lines[i] !== lines[i-1]) deduped.push(lines[i]);
+      }
+      return deduped;
+    }
+
+    // Tabs
+    function addTab(doc) {
+      const el = document.createElement('div');
+      el.className = 'tab';
+      el.dataset.id = String(doc.id);
+      const name = document.createElement('span');
+      name.className = 'tab-name';
+      name.textContent = doc.name;
+      const close = document.createElement('button');
+      close.className = 'tab-close';
+      close.textContent = '×';
+      close.title = 'Close';
+      close.addEventListener('click', (e) => {
+        e.stopPropagation();
+        closeDoc(doc.id);
+      });
+      el.appendChild(name);
+      el.appendChild(close);
+      el.addEventListener('click', () => switchDoc(doc.id));
+      tabs.appendChild(el);
+      refreshTabs();
+    }
+
+    function refreshTabs() {
+      const nodes = tabs.querySelectorAll('.tab');
+      nodes.forEach(n => {
+        const id = Number(n.dataset.id);
+        n.classList.toggle('active', id === activeId);
+      });
+      tabs.classList.toggle('empty', docs.length === 0);
+    }
+
+    function switchDoc(id) {
+      const doc = docs.find(d => d.id === id);
+      activeId = id;
+      refreshTabs();
+      if (!doc) { setMessage('No file loaded.'); return; }
+      resetUI();
+      renderActive(doc);
+      updateSearchUI();
+    }
+
+    function closeDoc(id) {
+      const idx = docs.findIndex(d => d.id === id);
+      if (idx === -1) return;
+      const wasActive = (activeId === id);
+      docs.splice(idx, 1);
+      const tab = tabs.querySelector(`.tab[data-id="${id}"]`);
+      if (tab) tab.remove();
+      if (docs.length === 0) {
+        activeId = null;
+        content.innerHTML = '';
+        message.textContent = 'No file loaded.';
+        controls.hidden = true;
+        updateSearchUI();
+      } else if (wasActive) {
+        const next = docs[Math.max(0, idx - 1)] || docs[0];
+        switchDoc(next.id);
+      } else {
+        refreshTabs();
+      }
+    }
+
+    function getActiveDoc() { return docs.find(d => d.id === activeId) || null; }
+
+    async function renderActive(doc) {
+      if (doc.type === 'pdf') {
+        await renderPDFDoc(doc);
+      } else if (doc.type === 'docx') {
+        await renderDOCXDoc(doc);
+      } else if (doc.type === 'xlsx') {
+        await renderXLSXDoc(doc);
+      } else if (doc.type === 'pptx') {
+        await renderPPTXDoc(doc);
+      } else {
+        setMessage('Unsupported file type: ' + doc.type);
+      }
+      applyHighlight(doc);
+    }
+
+    // Search
+    function updateSearchUI() {
+      const doc = getActiveDoc();
+      const total = (doc && doc.query && doc.query.matches) ? doc.query.matches.length : 0;
+      const idx = (doc && doc.query) ? Math.max(0, doc.query.current + 1) : 0;
+      searchInfo.textContent = `${idx} / ${total}`;
+      searchResults.hidden = (searchScope.value !== 'all');
+    }
+
+    function clearHighlights(root) {
+      // unwrap <mark class="hl">
+      const marks = (root || content).querySelectorAll('mark.hl');
+      marks.forEach(m => {
+        const parent = m.parentNode;
+        while (m.firstChild) parent.insertBefore(m.firstChild, m);
+        parent.removeChild(m);
+        parent.normalize();
+      });
+    }
+
+    function highlightInElement(el, query, caseSensitive) {
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, null);
+      const nodes = [];
+      while (walker.nextNode()) nodes.push(walker.currentNode);
+      const needle = caseSensitive ? query : query.toLowerCase();
+      nodes.forEach((node) => {
+        const text = node.nodeValue;
+        if (!text || !text.trim()) return;
+        const hay = caseSensitive ? text : text.toLowerCase();
+        if (!needle) return;
+        let idx = 0;
+        let last = 0;
+        let found = false;
+        const frag = document.createDocumentFragment();
+        while ((idx = hay.indexOf(needle, last)) > -1) {
+          found = true;
+          if (idx > last) frag.appendChild(document.createTextNode(text.slice(last, idx)));
+          const mark = document.createElement('mark');
+          mark.className = 'hl';
+          mark.textContent = text.substr(idx, query.length);
+          frag.appendChild(mark);
+          last = idx + query.length;
+        }
+        if (!found) return;
+        if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)));
+        node.parentNode.replaceChild(frag, node);
+      });
+    }
+
+    async function applyHighlight(doc) {
+      clearHighlights();
+      const q = (doc.query.text || '').trim();
+      if (!q) return;
+      if (doc.type === 'pdf') {
+        // re-render current page to apply pdf-hit markers
+        if (doc.state && doc.state.currentPage) {
+          await renderPDFPage(doc, doc.state.currentPage);
+        }
+      } else {
+        highlightInElement(content, q, searchCase.checked);
+      }
+    }
+
+    async function ensurePdfIndex(doc) {
+      if (doc.index.pages && doc.index.pages.length) return;
+      // Prepare pdfDoc
+      if (!doc.state.pdfDoc) {
+        const loadingTask = pdfjsLib.getDocument({ data: doc.arrayBuffer });
+        doc.state.pdfDoc = await loadingTask.promise;
+        if (!doc.state.currentPage) doc.state.currentPage = 1;
+        if (!doc.state.scale) doc.state.scale = 1.0;
+      }
+      const num = doc.state.pdfDoc.numPages;
+      doc.index.pages = [];
+      for (let i = 1; i <= num; i++) {
+        const page = await doc.state.pdfDoc.getPage(i);
+        const textContent = await page.getTextContent();
+        const text = textContent.items.map(it => it.str).join('\n');
+        doc.index.pages.push({ num: i, text });
+      }
+    }
+
+    async function buildMatches(doc, q) {
+      const matches = [];
+      const cs = searchCase.checked;
+      const norm = s => cs ? s : (s||'').toLowerCase();
+      const needle = norm(q);
+      if (!needle) return matches;
+      if (doc.type === 'pdf') {
+        await ensurePdfIndex(doc);
+        for (const p of doc.index.pages) {
+          const hay = norm(p.text);
+          let i = 0;
+          while ((i = hay.indexOf(needle, i)) > -1) {
+            matches.push({ where: `Page ${p.num}`, page: p.num, index: i });
+            i += needle.length || 1;
+          }
+        }
+      } else if (doc.type === 'docx') {
+        const hay = norm(doc.index.text || '');
+        let i = 0;
+        while ((i = hay.indexOf(needle, i)) > -1) { matches.push({ where: 'Document', index: i }); i += needle.length || 1; }
+      } else if (doc.type === 'xlsx') {
+        for (const s of (doc.index.sheets || [])) {
+          const hay = norm(s.text || '');
+          let i = 0;
+          while ((i = hay.indexOf(needle, i)) > -1) { matches.push({ where: `Sheet ${s.name}`, sheet: s.name, index: i }); i += needle.length || 1; }
+        }
+      } else if (doc.type === 'pptx') {
+        for (const sl of (doc.index.slides || [])) {
+          const hay = norm(sl.text || '');
+          let i = 0;
+          while ((i = hay.indexOf(needle, i)) > -1) { matches.push({ where: `Slide ${sl.num}`, slide: sl.num, index: i }); i += needle.length || 1; }
+        }
+      }
+      return matches;
+    }
+
+    async function runSearch(scopeAll = false, advance = 0) {
+      const q = searchInput.value || '';
+      const cs = searchCase.checked;
+      if (!q.trim()) {
+        const doc = getActiveDoc();
+        if (doc) { doc.query = { text:'', matches:[], current:-1 }; await applyHighlight(doc); }
+        searchInfo.textContent = '0 / 0';
+        searchResults.hidden = true;
+        searchResults.innerHTML = '';
+        return;
+      }
+      if (scopeAll || searchScope.value === 'all') {
+        // Build results for all docs
+        searchResults.hidden = false;
+        searchResults.innerHTML = '';
+        for (const d of docs) {
+          const group = document.createElement('div');
+          group.className = 'result-group';
+          const hdr = document.createElement('h4');
+          hdr.textContent = `${d.name} — indexing…`;
+          group.appendChild(hdr);
+          const ul = document.createElement('ul');
+          group.appendChild(ul);
+          searchResults.appendChild(group);
+
+          d.query.text = q;
+          d.query.matches = await buildMatches(d, q);
+          d.query.current = -1;
+          hdr.textContent = `${d.name} — ${d.query.matches.length} hit(s)`;
+
+          d.query.matches.slice(0,200).forEach((m, idx) => {
+            const li = document.createElement('li');
+            li.textContent = `${m.where}`;
+            li.addEventListener('click', async () => {
+              switchDoc(d.id);
+              if (d.type === 'pdf' && m.page) { d.state.currentPage = m.page; await renderActive(d); }
+              if (d.type === 'xlsx' && m.sheet) {
+                const sel = document.getElementById('sheetSelect');
+                if (sel && sel.value !== m.sheet) { sel.value = m.sheet; sel.dispatchEvent(new Event('change')); }
+              }
+              d.query.current = idx;
+              await applyHighlight(d);
+              updateSearchUI();
+            });
+            ul.appendChild(li);
+          });
+        }
+        updateSearchUI();
+      } else {
+        const doc = getActiveDoc();
+        if (!doc) return;
+        doc.query.text = q;
+        doc.query.matches = await buildMatches(doc, q);
+        if (advance !== 0 && doc.query.matches.length) {
+          doc.query.current = (doc.query.current + advance + doc.query.matches.length) % doc.query.matches.length;
+        } else if (doc.query.current < 0 && doc.query.matches.length) {
+          doc.query.current = 0;
+        }
+        // navigate to current match if applicable
+        const m = doc.query.matches[doc.query.current];
+        if (m) {
+          if (doc.type === 'pdf' && m.page) { doc.state.currentPage = m.page; await renderActive(doc); }
+          if (doc.type === 'xlsx' && m.sheet) {
+            const sel = document.getElementById('sheetSelect');
+            if (sel && sel.value !== m.sheet) { sel.value = m.sheet; sel.dispatchEvent(new Event('change')); }
+          }
+        }
+        await applyHighlight(doc);
+        updateSearchUI();
+      }
+    }
+
+    searchInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { runSearch(false, e.shiftKey ? -1 : +1); }
+      if (e.key === 'Escape') { searchInput.blur(); }
+    });
+    searchPrev.addEventListener('click', () => runSearch(false, -1));
+    searchNext.addEventListener('click', () => runSearch(false, +1));
+    searchScope.addEventListener('change', () => runSearch());
+    searchCase.addEventListener('change', () => runSearch());
+
+    // keyboard shortcuts
+    window.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'o') { e.preventDefault(); fileInput.click(); }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'w') { e.preventDefault(); const d = getActiveDoc(); if (d) closeDoc(d.id); }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') { e.preventDefault(); searchInput.focus(); searchInput.select(); }
+      if (e.key === 'F3') { e.preventDefault(); runSearch(false, e.shiftKey ? -1 : +1); }
+      const d = getActiveDoc();
+      if (d && d.type === 'pdf') {
+        if (e.key === 'ArrowLeft' || e.key === 'PageUp') { e.preventDefault(); prevPageBtn.click(); }
+        if (e.key === 'ArrowRight' || e.key === 'PageDown') { e.preventDefault(); nextPageBtn.click(); }
+        if (e.key === 'Home') { e.preventDefault(); d.state.currentPage = 1; renderPDFPage(d, d.state.currentPage); }
+        if (e.key === 'End') { e.preventDefault(); d.state.currentPage = d.state.pdfDoc ? d.state.pdfDoc.numPages : 1; renderPDFPage(d, d.state.currentPage); }
+      }
+    });
+
+    function flash(btn) {
+      const old = btn.textContent;
+      btn.textContent = 'Copied!';
+      setTimeout(() => (btn.textContent = old), 1200);
+    }
+
+  </script>
+</body>
+</html>
